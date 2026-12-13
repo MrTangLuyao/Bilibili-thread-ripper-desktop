@@ -1,0 +1,78 @@
+using System;
+using System.Drawing;
+using System.Linq;
+using System.Windows.Forms;
+
+static class WindowChecks
+{
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool SetProcessDPIAware();
+
+    static void CheckRestart()
+    {
+        var now = DateTime.UtcNow;
+        var guard = new RestartGuard(now);
+        if (guard.ShouldRestart(now.AddMinutes(-5), true) || guard.ShouldRestart(now.AddSeconds(2), false))
+            throw new Exception("Existing playback or special launch was not preserved");
+        if (!guard.ShouldRestart(now.AddSeconds(1), true)) throw new Exception("Original shortcut missed");
+        guard.Begin(now.AddSeconds(2));
+        if (guard.ShouldRestart(now.AddMinutes(1), true)) throw new Exception("Duplicate window restarted");
+        guard.Idle();
+        if (guard.ShouldRestart(now.AddSeconds(5), true)) throw new Exception("Replacement restarted in a loop");
+        if (!guard.ShouldRestart(now.AddMinutes(1), true)) throw new Exception("Restart stayed disabled");
+        guard.Begin(now.AddMinutes(1));
+        guard.Connected();
+        guard.Idle();
+        if (!guard.ShouldRestart(now.AddMinutes(1).AddSeconds(3), true)) throw new Exception("Next shortcut missed");
+        Console.WriteLine("Restart guard OK");
+    }
+
+    static void CheckText(Control control, float scale)
+    {
+        var size = TextRenderer.MeasureText(control.Text, control.Font, new Size(control.Width, int.MaxValue),
+            TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+        if (size.Height > control.Height || size.Width > control.Width)
+            throw new Exception("Text does not fit at " + scale + ": " + control.Text + " " + size + " " + control.Size);
+    }
+
+    [STAThread]
+    static void Main(string[] args)
+    {
+        SetProcessDPIAware();
+        CheckRestart();
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        foreach (float scale in new[] { 1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f })
+        using (var window = new BtrWindow(scale)) {
+            window.ShowState("正在重新開啟 B 站", "正在退出。", "", false);
+            if (window.Controls.OfType<Button>().Single().Enabled) throw new Exception("Restart allowed twice");
+            window.ShowState("B 站已在執行", "為了保留現有視窗，這次沒有自動重開。按下方按鈕可退出並重開 B 站一次，會中斷目前播放。", "重新開啟並加速", false);
+            var handle = window.Handle;
+            window.PerformAutoScale();
+            window.PerformLayout();
+            var controls = window.Controls.Cast<Control>().ToArray();
+            var button = controls.OfType<Button>().Single();
+            if (!button.Enabled || button.Text != "重新開啟並加速") throw new Exception("Missing action");
+            foreach (var c in controls) {
+                if (!window.ClientRectangle.Contains(c.Bounds)) throw new Exception("Clipped: " + c.Text);
+                if (controls.Any(other => other != c && c.Bounds.IntersectsWith(other.Bounds)))
+                    throw new Exception("Overlap: " + c.Text);
+                CheckText(c, scale);
+            }
+            window.ShowState("影片加速已生效", "已下載 264.05 MB  ·  7680 × 4320\n最近跳轉到出畫的時間（秒）\n未緩衝 0.74   ·   未緩衝 1.55   ·   未緩衝 0.43", "暫停加速", true);
+            foreach (var c in controls) CheckText(c, scale);
+            using (var bitmap = new Bitmap(window.Width, window.Height)) {
+                window.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
+                // Hidden forms may not paint child windows. Render each one at its actual client coordinates.
+                var origin = window.PointToScreen(Point.Empty);
+                foreach (var control in controls) {
+                    var bounds = control.Bounds;
+                    bounds.Offset(origin.X - window.Left, origin.Y - window.Top);
+                    control.DrawToBitmap(bitmap, bounds);
+                }
+                if (args.Length == 1 && scale == 1.75f) bitmap.Save(args[0], System.Drawing.Imaging.ImageFormat.Png);
+            }
+            Console.WriteLine("{0:P0} layout and text OK, action {1}", scale, button.Bounds);
+        }
+    }
+}
