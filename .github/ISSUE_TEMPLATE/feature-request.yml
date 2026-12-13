@@ -1,5 +1,5 @@
-name: 💡 功能建议 / Feature request
-description: 希望新增或改善的功能 / Suggest a new feature or improvement
+name: 💡 功能建议
+description: 想要的新功能，或者觉得哪里可以做得更好
 title: "[建议] "
 labels: ["enhancement"]
 body:
@@ -8,23 +8,10 @@ body:
       value: |
         本人最近比较忙，并且经常回国，所以收到反馈修复可能需要一段时间。同时我想为本项目找一个维护者，如果你感兴趣，可以跟我联系：louieluyaotang@gmail.com
 
-        Replies may take some time. The maintainer is looking for help and welcomes contact at the address above.
-
-  - type: dropdown
-    id: edition
-    attributes:
-      label: 使用方式 / Edition
-      options:
-        - 便携版 / Portable (BTR.exe)
-        - 安装版 / Installed (BTR_Desktop.exe)
-        - 两者或不确定 / Both or unsure
-    validations:
-      required: true
-
   - type: textarea
     id: idea
     attributes:
-      label: 你的想法 / Your idea
-      description: 请描述现有困难和希望得到的效果。 / Describe the problem and the outcome you want.
+      label: 你的想法
+      description: 想要什么功能，或者现在哪里用着不方便，都可以写。
     validations:
       required: true
