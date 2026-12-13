@@ -1,5 +1,5 @@
-name: 🐞 卡顿 / 播放问题
-description: 视频卡顿、加载慢、播放不正常，或者安装、更新出错
+name: 🐞 播放与启动问题 / Playback and startup
+description: 播放、连接、安装或更新出错 / Playback, connection, setup or update problems
 title: "[问题] "
 labels: ["bug"]
 body:
@@ -8,37 +8,53 @@ body:
       value: |
         本人最近比较忙，并且经常回国，所以收到反馈修复可能需要一段时间。同时我想为本项目找一个维护者，如果你感兴趣，可以跟我联系：louieluyaotang@gmail.com
 
-        谢谢你愿意反馈！为了更快找到原因，麻烦写上下面几项。
+        Replies may take some time. The maintainer is looking for help and welcomes contact at the address above.
+
+        请隐去账号、登录信息和带参数的媒体地址。填写时可用中文或英文。
+        Please redact account details, sign-in data and full media URLs. Chinese and English are both welcome.
+
+  - type: dropdown
+    id: edition
+    attributes:
+      label: 使用方式 / Edition
+      options:
+        - 便携版 / Portable (BTR.exe)
+        - 安装版 / Installed (BTR_Desktop.exe)
+        - 两者或不确定 / Both or unsure
+    validations:
+      required: true
 
   - type: input
     id: version
     attributes:
-      label: BTR Desktop 版本
-      description: 客户端「设置」第一项「BTR 线程撕裂者」标题旁边就是版本号。
-      placeholder: 比如：2026.11.15.1-d1
+      label: BTR Desktop 版本 / Version
+      description: 请查看闪电电视或悬浮球面板的版本号。 / See the lightning TV or floating button panel.
+      placeholder: 2026.11.15.1-d1 / 2026.11.15.1 · 臨時版
     validations:
       required: true
 
   - type: input
     id: client
     attributes:
-      label: 哔哩哔哩客户端版本
-      description: 客户端「设置」→「关于哔哩哔哩」里能看到。
-      placeholder: 比如：1.20.0
+      label: 哔哩哔哩客户端版本 / Client version
+      description: 客户端「设置」→「关于哔哩哔哩」 / Client settings → About Bilibili
+      placeholder: "1.20.0"
     validations:
       required: true
 
   - type: input
     id: network
     attributes:
-      label: 所在地区和网络运营商
-      placeholder: 比如：美国，Verizon
+      label: 所在地区和网络运营商 / Region and internet provider
+      placeholder: 美国 / US, Verizon
     validations:
       required: true
 
   - type: textarea
     id: details
     attributes:
-      label: 补充信息
-      description: 遇到的情况、截图、错误提示都可以写在这里。安装或更新出错的话，可以附上 `%LOCALAPPDATA%\BTR_Desktop\logs` 里的日志。
-      placeholder: 比如：打开 4K 视频后一直转圈，播一会儿又卡住
+      label: 复现步骤和实际结果 / Steps and actual results
+      description: |
+        请写明启动顺序、画质、是否跳转以及窗口提示。安装版可附上经过检查的日志，位于 `%LOCALAPPDATA%\BTR_Desktop\logs`。
+        Include launch order, quality, any seeking and the message shown. For the installed edition, you can attach reviewed logs from the folder above.
+      placeholder: 拖动 4K 视频进度条后一直加载 / Playback stalls after seeking in 4K

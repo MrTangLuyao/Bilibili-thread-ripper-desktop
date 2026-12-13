@@ -1,5 +1,5 @@
 blank_issues_enabled: true
 contact_links:
-  - name: 🌐 网页版问题
+  - name: 🌐 网页版问题 / Browser edition
     url: https://github.com/MrTangLuyao/Bilibili-thread-ripper/issues
-    about: 油猴脚本版（网页版）的问题，请到网页版仓库反馈
+    about: 网页版问题请到对应仓库反馈。 / Report userscript issues in the browser repository.
