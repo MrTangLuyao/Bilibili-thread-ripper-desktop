@@ -37,6 +37,15 @@ internal sealed class Bilibili : IDisposable
         }
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr FindWindow(string className, string title);
+
+    // Cheap idle check only. Running() still verifies session, image and publisher.
+    internal static bool HomeVisible()
+    {
+        return FindWindow("Chrome_WidgetWin_1", "哔哩哔哩 (゜-゜)つロ 干杯~-bilibili") != IntPtr.Zero;
+    }
+
     internal static bool IsClientWindow(int pid)
     {
         try {
@@ -62,8 +71,10 @@ internal sealed class Bilibili : IDisposable
                 try {
                     if (p.ProcessName == Name && !p.HasExited && p.SessionId == session)
                         return new Bilibili(p, args);
-                } catch {
+                } catch (Exception e) {
+                    bool gone = p.HasExited;
                     p.Dispose();
+                    if (gone && (e is InvalidOperationException || e is Win32Exception)) continue;
                     throw;
                 }
                 p.Dispose();
@@ -85,19 +96,46 @@ internal sealed class Bilibili : IDisposable
 
     // The client's caption is custom. Windows' standard close message only hides it.
     // Hit-test the caption, then verify all three controls. Never click a screen coordinate.
-    AutomationElement CloseButton(IntPtr handle, System.Windows.Rect area)
+    AutomationElement CloseButton(AutomationElement document, IntPtr handle, System.Windows.Rect area)
     {
         double scale = GetDpiForWindow(handle) / 96.0;
         var point = new System.Windows.Point(area.Right - 48 * scale, area.Top + 38 * scale);
         var image = AutomationElement.FromPoint(point);
-        if (image == null || image.Current.ProcessId != Pid || image.Current.ControlType != ControlType.Image) return null;
+        if (image != null && image.Current.ProcessId == Pid && image.Current.ControlType == ControlType.Image) {
+            var hit = CaptionButton(image, area);
+            if (hit != null) return hit;
+        }
+        // A covering window must not prevent discovery or receive a click.
+        foreach (AutomationElement icon in document.FindAll(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image))) {
+            var bounds = icon.Current.BoundingRectangle;
+            if (bounds.IsEmpty || bounds.Left < area.Right - 110 * scale ||
+                bounds.Top > area.Top + 90 * scale || icon.Current.ProcessId != Pid) continue;
+            var found = CaptionButton(icon, area);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    internal static bool CaptionGeometry(System.Windows.Rect area, System.Windows.Rect box)
+    {
+        if (box.IsEmpty || box.Width < 24 || box.Width > 144 || Math.Abs(box.Width - box.Height) > 3)
+            return false;
+        // Electron's zoom can differ from Windows scaling on a second monitor.
+        double unit = box.Width / 32;
+        return Math.Abs(area.Right - box.Right - 32 * unit) <= 10 * unit &&
+            Math.Abs(box.Top - area.Top - 22 * unit) <= 10 * unit;
+    }
+
+    static AutomationElement CaptionButton(AutomationElement image, System.Windows.Rect area)
+    {
         var tree = TreeWalker.RawViewWalker;
         var button = tree.GetParent(image);
         if (button == null || button.Current.ControlType != ControlType.Custom ||
             tree.GetNextSibling(button) != null) return null;
         var box = button.Current.BoundingRectangle;
-        if (!box.Contains(point) || Math.Abs(box.Width - 32 * scale) > 4 ||
-            Math.Abs(box.Width - box.Height) > 3) return null;
+        if (!CaptionGeometry(area, box)) return null;
+        double scale = box.Width / 32;
         var sibling = button;
         for (int n = 1; n <= 2; n++) {
             sibling = tree.GetPreviousSibling(sibling);
@@ -118,12 +156,13 @@ internal sealed class Bilibili : IDisposable
         return controls.Count == 0 ? null : controls[controls.Count - 1];
     }
 
-    bool ConfirmExit(System.Windows.Rect area, Func<bool> cancelled)
+    bool ConfirmExit(AutomationElement root, System.Windows.Rect area, Func<bool> cancelled)
     {
-        var point = new System.Windows.Point(area.Left + area.Width / 2, area.Top + area.Height / 2);
-        var dialog = AutomationElement.FromPoint(point);
-        if (dialog == null || dialog.Current.ProcessId != Pid || dialog.Current.BoundingRectangle.Width >= area.Width ||
-            dialog.FindFirst(TreeScope.Children, new PropertyCondition(AutomationElement.NameProperty, "点击关闭按钮以后：")) == null)
+        var label = root.FindFirst(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.NameProperty, "点击关闭按钮以后："));
+        if (label == null) return false;
+        var dialog = TreeWalker.RawViewWalker.GetParent(label);
+        if (dialog == null || dialog.Current.ProcessId != Pid || dialog.Current.BoundingRectangle.Width >= area.Width)
             return false;
         var exit = Option(dialog, "退出应用", ControlType.RadioButton);
         var remember = Option(dialog, "不再提示", ControlType.CheckBox);
@@ -151,37 +190,64 @@ internal sealed class Bilibili : IDisposable
         return true;
     }
 
+    static bool IsTransientUiError(Exception e)
+    {
+        return e is ElementNotAvailableException || e is COMException;
+    }
+
     internal bool RequestExit(Func<bool> cancelled)
     {
         if (!PlainLaunch) return false;
         var clock = Stopwatch.StartNew();
+        bool closeRequested = false;
         while (clock.ElapsedMilliseconds < 24000 && !cancelled() && !Exited) {
-            main.Refresh();
-            var handle = main.MainWindowHandle;
-            if (handle != IntPtr.Zero && main.MainWindowTitle.Contains(Name)) {
-                var root = AutomationElement.FromHandle(handle);
-                // Asking Electron for its document makes the individual caption controls
-                // available. Until then a hit test only returns the whole window.
-                var document = root.FindFirst(TreeScope.Descendants, new AndCondition(
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
-                    new NotCondition(new PropertyCondition(AutomationElement.NameProperty, "Chrome Legacy Window"))));
-                var area = root.Current.BoundingRectangle;
-                var close = document != null && document.Current.Name.Contains(Name) ? CloseButton(handle, area) : null;
-                object invoke;
-                if (close != null && close.TryGetCurrentPattern(InvokePattern.Pattern, out invoke) && !cancelled()) {
-                    ((InvokePattern)invoke).Invoke();
-                    for (int i = 0; i < 25 && !cancelled(); i++) {
-                        if (main.WaitForExit(200)) return true;
-                        if (ConfirmExit(area, cancelled)) {
-                            for (int tick = 0; tick < 80 && !cancelled(); tick++)
-                                if (main.WaitForExit(250)) return true;
-                            return Exited;
-                        }
-                    }
-                    return Exited;
-                }
+            try {
+                if (TryClose(cancelled, ref closeRequested)) return true;
+                if (closeRequested) return Exited;
+            } catch (Exception e) {
+                // A startup repaint can replace the caption. Only retry before
+                // issuing Close. Never invoke Close twice for a single launch.
+                if (!IsTransientUiError(e)) throw;
+                if (closeRequested) return main.WaitForExit(1500);
             }
             Thread.Sleep(220);
+        }
+        return false;
+    }
+
+    bool TryClose(Func<bool> cancelled, ref bool closeRequested)
+    {
+        main.Refresh();
+        var handle = main.MainWindowHandle;
+        if (handle != IntPtr.Zero && main.MainWindowTitle.Contains(Name)) {
+            var root = AutomationElement.FromHandle(handle);
+            // Asking Electron for its document makes the individual caption controls
+            // available. Until then a hit test only returns the whole window.
+            var document = root.FindFirst(TreeScope.Descendants, new AndCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
+                new NotCondition(new PropertyCondition(AutomationElement.NameProperty, "Chrome Legacy Window"))));
+            var area = root.Current.BoundingRectangle;
+            var close = document != null && document.Current.Name.Contains(Name) ? CloseButton(document, handle, area) : null;
+            object invoke;
+            if (close != null && close.TryGetCurrentPattern(InvokePattern.Pattern, out invoke) && !cancelled()) {
+                closeRequested = true;
+                ((InvokePattern)invoke).Invoke();
+                for (int i = 0; i < 25 && !cancelled(); i++) {
+                    if (main.WaitForExit(200)) return true;
+                    bool confirmed;
+                    try { confirmed = ConfirmExit(root, area, cancelled); }
+                    catch (Exception e) {
+                        if (!IsTransientUiError(e)) throw;
+                        continue;
+                    }
+                    if (confirmed) {
+                        for (int tick = 0; tick < 80 && !cancelled(); tick++)
+                            if (main.WaitForExit(250)) return true;
+                        return Exited;
+                    }
+                }
+                return Exited;
+            }
         }
         return false;
     }

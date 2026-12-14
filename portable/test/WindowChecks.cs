@@ -21,9 +21,25 @@ static class WindowChecks
         if (guard.ShouldRestart(now.AddSeconds(5), true)) throw new Exception("Replacement restarted in a loop");
         if (!guard.ShouldRestart(now.AddMinutes(1), true)) throw new Exception("Restart stayed disabled");
         guard.Begin(now.AddMinutes(1));
-        guard.Connected();
+        guard.ReplacementSeen();
+        if (guard.ShouldRestart(now.AddSeconds(-1), true) || guard.ShouldRestart(now.AddMinutes(2), false))
+            throw new Exception("Replacement removed existing playback protection");
+        if (!guard.ShouldRestart(now.AddMinutes(1).AddSeconds(1), true))
+            throw new Exception("New process missed when the two launches have no idle scan between them");
         guard.Idle();
         if (!guard.ShouldRestart(now.AddMinutes(1).AddSeconds(3), true)) throw new Exception("Next shortcut missed");
+        guard.Begin(now.AddMinutes(2));
+        guard.ReplacementSeen();
+        guard.Idle();
+        if (!guard.ShouldRestart(now.AddMinutes(2).AddSeconds(4), true))
+            throw new Exception("Exit during startup blocked the next shortcut");
+        foreach (double zoom in new[] { 1, 1.25, 1.5, 1.75, 2, 2.5, 3 }) {
+            var area = new System.Windows.Rect(-1920, 150, 1800, 1050);
+            var close = new System.Windows.Rect(area.Right - 64 * zoom, area.Top + 22 * zoom, 32 * zoom, 32 * zoom);
+            if (!Bilibili.CaptionGeometry(area, close)) throw new Exception("Caption not recognized");
+            close.Offset(-42 * zoom, 0);
+            if (Bilibili.CaptionGeometry(area, close)) throw new Exception("Maximize mistaken for Close");
+        }
         Console.WriteLine("Restart guard OK");
     }
 

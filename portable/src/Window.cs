@@ -31,10 +31,11 @@ internal sealed class BtrWindow : Form
     [DllImport("user32.dll")]
     static extern uint GetWindowThreadProcessId(IntPtr handle, out int pid);
 
-    internal bool WatchWindows()
+    protected override void OnHandleCreated(EventArgs e)
     {
+        base.OnHandleCreated(e);
         shellMessage = RegisterWindowMessage("SHELLHOOK");
-        return shellMessage != 0 && RegisterShellHookWindow(Handle);
+        if (shellMessage != 0 && !RegisterShellHookWindow(Handle)) shellMessage = 0;
     }
 
     protected override void OnHandleDestroyed(EventArgs e)

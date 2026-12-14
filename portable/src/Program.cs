@@ -12,10 +12,11 @@ using System.Windows.Forms;
 // this restart, and a replacement that drops its launch options cannot loop.
 internal sealed class RestartGuard
 {
+    readonly DateTime startedAt;
     DateTime armedAfter;
     bool attempted;
 
-    internal RestartGuard(DateTime now) { armedAfter = now; }
+    internal RestartGuard(DateTime now) { startedAt = armedAfter = now; }
     internal bool ShouldRestart(DateTime started, bool plain)
     {
         return plain && !attempted && started >= armedAfter;
@@ -27,7 +28,9 @@ internal sealed class RestartGuard
         armedAfter = now.AddSeconds(30);
     }
 
-    internal void Connected() { armedAfter = DateTime.MinValue; }
+    // A replacement with the expected options ends the loop guard even if
+    // its home page hasn't loaded. The next process may arrive before Idle.
+    internal void ReplacementSeen() { armedAfter = startedAt; attempted = false; }
     internal void Idle() { attempted = false; }
 }
 
@@ -48,7 +51,9 @@ internal sealed class Program
             float scale;
             using (var graphics = Graphics.FromHwnd(IntPtr.Zero)) scale = graphics.DpiX / 96f;
             using (var form = new BtrWindow(scale)) {
-                var app = new Program(form);
+                Program app;
+                using (var self = Process.GetCurrentProcess())
+                    app = new Program(form, self.StartTime.ToUniversalTime());
                 var ui = SynchronizationContext.Current;
                 var listener = ThreadPool.RegisterWaitForSingleObject(show, (state, expired) => {
                     ui.Post(_ => { if (!app.closing && !form.IsDisposed) form.RestoreWindow(); }, null);
@@ -60,18 +65,19 @@ internal sealed class Program
     }
 
     readonly BtrWindow window;
-    readonly RestartGuard restart = new RestartGuard(DateTime.UtcNow);
-    // Only a client with an existing connection needs page refreshes.
+    readonly RestartGuard restart;
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     Bilibili client;
     Player player;
     DateTime since, burstUntil;
     volatile bool closing;
-    bool busy, pending, failed, paused, watching, restartRequested;
+    bool busy, pending, failed, paused, restartRequested;
+    int discoveryRetries;
     bool? changeEnabled;
 
-    Program(BtrWindow form)
+    Program(BtrWindow form, DateTime started)
     {
+        restart = new RestartGuard(started);
         window = form;
         window.Command += () => {
             if (failed) { failed = false; Release(); }
@@ -79,17 +85,21 @@ internal sealed class Program
             else if (!busy && client != null && client.PlainLaunch) restartRequested = true;
             Wake();
         };
-        timer.Tick += (sender, e) => Wake();
+        timer.Tick += (sender, e) => {
+            if (client != null || discoveryRetries > 0 || Bilibili.HomeVisible()) Wake();
+        };
         window.WindowOpened += pid => {
-            if (closing || failed) return;
+            if (closing || (failed && client != null)) return;
             if (client != null) {
-                if (player == null || pid != client.Pid) return;
+                if (pid != client.Pid || player == null) return;
                 burstUntil = DateTime.UtcNow.AddSeconds(3);
-            } else if (!Bilibili.IsClientWindow(pid)) return;
+            } else {
+                if (!Bilibili.IsClientWindow(pid)) return;
+                discoveryRetries = 4;
+            }
             Wake();
         };
         window.Shown += (sender, e) => {
-            watching = window.WatchWindows();
             Wake();
         };
         window.FormClosing += (sender, e) => {
@@ -140,7 +150,11 @@ internal sealed class Program
         try {
             do {
                 pending = false;
-                if (client != null && client.Exited) Release();
+                if (client != null && client.Exited) {
+                    Release();
+                    restart.Idle();
+                    discoveryRetries = 3;
+                }
                 await Step();
             } while (pending && !closing);
         } catch (InvalidOperationException e) { Error(e.Message); }
@@ -151,6 +165,11 @@ internal sealed class Program
         } finally {
             busy = false;
             if (closing) Finish();
+            else if (client == null) {
+                // Shell events can be missed while Explorer or the tray restarts.
+                timer.Interval = discoveryRetries > 0 ? 450 : 5000;
+                timer.Start();
+            }
             else if (!failed && player != null) {
                 timer.Interval = DateTime.UtcNow < burstUntil ? 300 : paused ? 4000 : 1800;
                 timer.Start();
@@ -162,19 +181,15 @@ internal sealed class Program
     {
         if (restartRequested) window.Hide();
         restartRequested = false;
-        restart.Begin(DateTime.UtcNow);
         window.ShowState("正在重新開啟 B 站", "已偵測到 B 站。等原視窗正常退出後，BTR 會重新開啟一次並連接播放器。", "", false);
         // Let the newly created main window finish its startup work.
         await Task.Delay(900);
-        if (closing || client.Exited) return;
-        bool stopped;
-        try { stopped = await Task.Run(() => client.RequestExit(() => closing)); }
-        catch (System.Windows.Automation.ElementNotAvailableException) { stopped = false; }
-        catch (System.Runtime.InteropServices.COMException) { stopped = false; }
+        if (closing || client.Exited) { pending = !closing; return; }
+        bool stopped = await Task.Run(() => client.RequestExit(() => closing));
         if (closing) return;
         if (!stopped) {
             if (client.Exited) { pending = true; return; }
-            window.ShowState("B 站尚未退出", "B 站未能正常退出，已停止自動重開。你可以繼續使用原視窗，或按下方按鈕再試一次。", "重新開啟並加速", false);
+            window.ShowState("B 站尚未退出", "如果 B 站已縮到系統匣，請先還原首頁，並把關閉方式設為詢問或退出，再試一次。", "重新開啟並加速", false);
             return;
         }
         await Task.Delay(750);
@@ -186,6 +201,8 @@ internal sealed class Program
             window.ShowState("正在啟動加速", "正在等候 B 站首頁載入，請稍候。", "", false);
             using (var launched = Process.Start(start)) {
                 if (launched == null) throw new InvalidOperationException("未能重新啟動 B 站，請用原捷徑打開。");
+                restart.Begin(DateTime.UtcNow);
+                discoveryRetries = 8;
             }
         }
         pending = true;
@@ -194,17 +211,17 @@ internal sealed class Program
     async Task Step()
     {
         if (client == null) {
+            if (discoveryRetries > 0) discoveryRetries--;
             client = await Task.Run(() => Bilibili.Running());
             if (closing) return;
+            failed = false;
             if (client == null) {
                 restart.Idle();
-                if (!watching) {
-                    watching = window.WatchWindows();
-                    if (!watching) { Error("Windows 沒有開啟新視窗通知，目前無法自動偵測。"); return; }
-                }
+                if (discoveryRetries > 0) return;
                 window.ShowState("等候 B 站開啟", "照常點原本的 B 站捷徑。BTR 會自動重開 B 站一次並接入加速，完全退出後會回到待命。", "縮到系統匣", false);
                 return;
             }
+            discoveryRetries = 0;
             client.WatchExit(window, Wake);
             if (client.Exited) { pending = true; return; }
             if (client.Port == 0) {
@@ -215,6 +232,7 @@ internal sealed class Program
                     window.ShowState("保留目前的 B 站", "這次啟動帶有其他開啟選項。為免遺失原本的內容，BTR 已保留這個視窗。", "縮到系統匣", false);
                 return;
             }
+            restart.ReplacementSeen();
             player = new Player(client);
             since = DateTime.UtcNow;
             burstUntil = since.AddSeconds(5);
@@ -234,7 +252,6 @@ internal sealed class Program
             else window.ShowState("正在連接 B 站", "正在等候官方首頁或播放器載入。", "縮到系統匣", false);
             return;
         }
-        if (state != "conflict" && state != "error") restart.Connected();
         since = DateTime.UtcNow;
         paused = state == "disabled";
         long bytes;
