@@ -5,3 +5,5 @@ BTR_Desktop.exe
 BTR_Guard.exe
 release/
 release-stage-*/
+/portable/BTR.exe
+/portable/test/_tmp_window_*.exe
