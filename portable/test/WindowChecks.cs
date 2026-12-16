@@ -12,6 +12,10 @@ static class WindowChecks
     {
         var now = DateTime.UtcNow;
         var guard = new RestartGuard(now);
+        var existing = now.AddMinutes(-5);
+        if (guard.AskOnce(existing, false) || guard.AskOnce(now.AddSeconds(1), true) ||
+            !guard.AskOnce(existing, true) || guard.AskOnce(existing, true))
+            throw new Exception("Existing ordinary launch must prompt exactly once");
         if (guard.ShouldRestart(now.AddMinutes(-5), true) || guard.ShouldRestart(now.AddSeconds(2), false))
             throw new Exception("Existing playback or special launch was not preserved");
         if (!guard.ShouldRestart(now.AddSeconds(1), true)) throw new Exception("Original shortcut missed");
@@ -62,7 +66,9 @@ static class WindowChecks
         using (var window = new BtrWindow(scale)) {
             window.ShowState("正在重新開啟 B 站", "正在退出。", "", false);
             if (window.Controls.OfType<Button>().Single().Enabled) throw new Exception("Restart allowed twice");
-            window.ShowState("B 站已在執行", "為了保留現有視窗，這次沒有自動重開。按下方按鈕可退出並重開 B 站一次，會中斷目前播放。", "重新開啟並加速", false);
+            window.ShowState("等候 B 站開啟", "按下方按鈕可直接啟動，省去重開時間。用原本的 B 站捷徑開啟時，BTR 仍會自動重開一次。", "直接開啟 B 站並加速", false);
+            foreach (Control c in window.Controls) CheckText(c, scale);
+            window.ShowState("B 站已在執行", "已保留目前的播放。想啟用加速時，可按下方按鈕重新開啟 B 站。", "重新開啟並加速", false);
             var handle = window.Handle;
             window.PerformAutoScale();
             window.PerformLayout();

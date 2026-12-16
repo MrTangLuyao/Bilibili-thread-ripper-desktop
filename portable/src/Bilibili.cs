@@ -27,7 +27,7 @@ internal sealed class Bilibili : IDisposable
     {
         main = process;
         Path = main.MainModule.FileName;
-        Validate();
+        Validate(Path);
         Started = main.StartTime.ToUniversalTime();
         PlainLaunch = string.Equals(args.Trim().Trim('"'), Path, StringComparison.OrdinalIgnoreCase);
         var match = Regex.Match(args, @"(?:^|\s)--remote-debugging-port=(\d{1,5})(?=\s|$)");
@@ -39,11 +39,22 @@ internal sealed class Bilibili : IDisposable
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern IntPtr FindWindow(string className, string title);
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
+    [DllImport("user32.dll")]
+    static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")]
+    static extern bool ShowWindowAsync(IntPtr window, int command);
+
+    static IntPtr HomeWindow()
+    {
+        return FindWindow("Chrome_WidgetWin_1", "哔哩哔哩 (゜-゜)つロ 干杯~-bilibili");
+    }
 
     // Cheap idle check only. Running() still verifies session, image and publisher.
     internal static bool HomeVisible()
     {
-        return FindWindow("Chrome_WidgetWin_1", "哔哩哔哩 (゜-゜)つロ 干杯~-bilibili") != IntPtr.Zero;
+        return HomeWindow() != IntPtr.Zero;
     }
 
     internal static bool IsClientWindow(int pid)
@@ -96,7 +107,7 @@ internal sealed class Bilibili : IDisposable
 
     // The client's caption is custom. Windows' standard close message only hides it.
     // Hit-test the caption, then verify all three controls. Never click a screen coordinate.
-    AutomationElement CloseButton(AutomationElement document, IntPtr handle, System.Windows.Rect area)
+    AutomationElement CloseButton(AutomationElement document, IntPtr handle, System.Windows.Rect area, bool scan)
     {
         double scale = GetDpiForWindow(handle) / 96.0;
         var point = new System.Windows.Point(area.Right - 48 * scale, area.Top + 38 * scale);
@@ -105,6 +116,8 @@ internal sealed class Bilibili : IDisposable
             var hit = CaptionButton(image, area);
             if (hit != null) return hit;
         }
+        // During startup the caption often appears before the feed has finished rendering.
+        if (!scan) return null;
         // A covering window must not prevent discovery or receive a click.
         foreach (AutomationElement icon in document.FindAll(TreeScope.Descendants,
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image))) {
@@ -156,12 +169,23 @@ internal sealed class Bilibili : IDisposable
         return controls.Count == 0 ? null : controls[controls.Count - 1];
     }
 
-    bool ConfirmExit(AutomationElement root, System.Windows.Rect area, Func<bool> cancelled)
+    bool ConfirmExit(AutomationElement root, System.Windows.Rect area, Func<bool> cancelled, bool scan)
     {
-        var label = root.FindFirst(TreeScope.Descendants,
-            new PropertyCondition(AutomationElement.NameProperty, "点击关闭按钮以后："));
+        // Locate the dialog heading without walking the whole video feed.
+        const string heading = "点击关闭按钮以后：";
+        var label = AutomationElement.FromPoint(new System.Windows.Point(
+            area.Left + area.Width / 2, area.Top + area.Height / 2 - 74 * captionScale));
+        if (label == null || label.Current.ProcessId != Pid || label.Current.Name != heading) {
+            if (!scan) return false;
+            label = root.FindFirst(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.NameProperty, heading));
+        }
         if (label == null) return false;
         var dialog = TreeWalker.RawViewWalker.GetParent(label);
+        // A hit on the text can return an inner text run instead of the heading.
+        for (int level = 0; level < 3 && dialog != null &&
+            dialog.Current.BoundingRectangle.Height < 120 * captionScale; level++)
+            dialog = TreeWalker.RawViewWalker.GetParent(dialog);
         if (dialog == null || dialog.Current.ProcessId != Pid || dialog.Current.BoundingRectangle.Width >= area.Width)
             return false;
         var exit = Option(dialog, "退出应用", ControlType.RadioButton);
@@ -200,26 +224,53 @@ internal sealed class Bilibili : IDisposable
         if (!PlainLaunch) return false;
         var clock = Stopwatch.StartNew();
         bool closeRequested = false;
+        int dialogChecks = 0;
+        long requestedAt = 0;
         while (clock.ElapsedMilliseconds < 24000 && !cancelled() && !Exited) {
             try {
-                if (TryClose(cancelled, ref closeRequested)) return true;
-                if (closeRequested) return Exited;
+                if (!closeRequested) {
+                    requestedAt = clock.ElapsedMilliseconds;
+                    TryClose(cancelled, ref closeRequested, requestedAt >= 2500);
+                } else if (clock.ElapsedMilliseconds - requestedAt > 12000) break;
             } catch (Exception e) {
-                // A startup repaint can replace the caption. Only retry before
-                // issuing Close. Never invoke Close twice for a single launch.
+                // Re-read the dialog after a repaint, without invoking Close twice.
                 if (!IsTransientUiError(e)) throw;
-                if (closeRequested) return main.WaitForExit(1500);
             }
-            Thread.Sleep(220);
+            if (main.WaitForExit(clock.ElapsedMilliseconds < 2500 ? 50 : 220)) return closeRequested;
+            if (!closeRequested || cancelled()) continue;
+            try {
+                var handle = HomeWindow();
+                int owner;
+                if (handle == IntPtr.Zero || GetWindowThreadProcessId(handle, out owner) == 0 || owner != Pid)
+                    handle = closeHandle;
+                if (GetWindowThreadProcessId(handle, out owner) == 0 || owner != Pid) continue;
+                var root = AutomationElement.FromHandle(handle);
+                if (!ConfirmExit(root, root.Current.BoundingRectangle, cancelled,
+                    ++dialogChecks >= 5)) continue;
+            } catch (Exception e) {
+                if (!IsTransientUiError(e)) throw;
+                continue;
+            }
+            for (int tick = 0; tick < 80 && !cancelled(); tick++)
+                if (main.WaitForExit(250)) return true;
+            break;
         }
-        return false;
+        return closeRequested && Exited;
     }
 
-    bool TryClose(Func<bool> cancelled, ref bool closeRequested)
+    IntPtr closeHandle;
+    double captionScale;
+    void TryClose(Func<bool> cancelled, ref bool closeRequested, bool scan)
     {
         main.Refresh();
-        var handle = main.MainWindowHandle;
-        if (handle != IntPtr.Zero && main.MainWindowTitle.Contains(Name)) {
+        var handle = HomeWindow();
+        int owner;
+        if (handle == IntPtr.Zero || GetWindowThreadProcessId(handle, out owner) == 0 || owner != Pid) {
+            handle = main.MainWindowHandle;
+            if (handle == IntPtr.Zero || !main.MainWindowTitle.Contains(Name)) return;
+        }
+        if (IsIconic(handle)) { ShowWindowAsync(handle, 9); return; }
+        if (handle != IntPtr.Zero) {
             var root = AutomationElement.FromHandle(handle);
             // Asking Electron for its document makes the individual caption controls
             // available. Until then a hit test only returns the whole window.
@@ -227,45 +278,36 @@ internal sealed class Bilibili : IDisposable
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
                 new NotCondition(new PropertyCondition(AutomationElement.NameProperty, "Chrome Legacy Window"))));
             var area = root.Current.BoundingRectangle;
-            var close = document != null && document.Current.Name.Contains(Name) ? CloseButton(document, handle, area) : null;
+            var close = document != null && document.Current.Name.Contains(Name) ? CloseButton(document, handle, area, scan) : null;
             object invoke;
             if (close != null && close.TryGetCurrentPattern(InvokePattern.Pattern, out invoke) && !cancelled()) {
+                closeHandle = handle;
+                captionScale = close.Current.BoundingRectangle.Width / 32;
                 closeRequested = true;
                 ((InvokePattern)invoke).Invoke();
-                for (int i = 0; i < 25 && !cancelled(); i++) {
-                    if (main.WaitForExit(200)) return true;
-                    bool confirmed;
-                    try { confirmed = ConfirmExit(root, area, cancelled); }
-                    catch (Exception e) {
-                        if (!IsTransientUiError(e)) throw;
-                        continue;
-                    }
-                    if (confirmed) {
-                        for (int tick = 0; tick < 80 && !cancelled(); tick++)
-                            if (main.WaitForExit(250)) return true;
-                        return Exited;
-                    }
-                }
-                return Exited;
             }
         }
-        return false;
     }
 
     // Prepare only after the old instance has released its single-instance lock.
     internal ProcessStartInfo PrepareRestart()
     {
         if (!PlainLaunch || !Exited) return null;
+        return PrepareStart(Path);
+    }
+
+    internal static ProcessStartInfo PrepareStart(string path)
+    {
         using (var other = Running()) if (other != null) return null;
-        Validate();
+        Validate(path);
         int port;
         var local = new TcpListener(IPAddress.Loopback, 0);
         try {
             local.Start();
             port = ((IPEndPoint)local.LocalEndpoint).Port;
         } finally { local.Stop(); }
-        return new ProcessStartInfo(Path, "--remote-debugging-address=127.0.0.1 --remote-debugging-port=" + port) {
-            UseShellExecute = false, WorkingDirectory = System.IO.Path.GetDirectoryName(Path)
+        return new ProcessStartInfo(path, "--remote-debugging-address=127.0.0.1 --remote-debugging-port=" + port) {
+            UseShellExecute = false, WorkingDirectory = System.IO.Path.GetDirectoryName(path)
         };
     }
 
@@ -316,7 +358,9 @@ internal sealed class Bilibili : IDisposable
     [DllImport("wintrust.dll", ExactSpelling = true)]
     static extern int WinVerifyTrust(IntPtr window, [In] ref Guid policy, [In] Trust data);
 
-    void Validate()
+    internal string ClientPath { get { return Path; } }
+
+    static void Validate(string Path)
     {
         if (!string.Equals(System.IO.Path.GetFileName(Path), Name + ".exe", StringComparison.OrdinalIgnoreCase) ||
             !File.Exists(Path) || !File.Exists(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(Path), "resources", "app.asar")))
